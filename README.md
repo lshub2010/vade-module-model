@@ -10,6 +10,9 @@ core  ModuleLLMProvider ──router──▶ model/chat ──HTTP──▶ Ope
                                      └─ 返回 message + usage + finish_reason（非流式）
 ```
 
+本模块独立开发、测试和部署。业务实现只在本仓，跨模块协作由 Core 路由，不直接调用其他模块。
+`--check` 是本地清单检查，不证明联网或审批已通过；`--standalone` **不经过 Core 审批**，仅对受信输入使用。
+
 ## 工具
 
 | 工具 | 签名 | risk | timeout | idempotent |
@@ -254,15 +257,15 @@ PYTHONPATH=src python -m model_module --print-manifest | diff - manifest.json   
 ## 运行
 
 ```bash
-# 在模块仓库根目录执行，先将同一版 Vade 的 0.2.x SDK wheel 放到 ../wheels。
-# 此目录只放一个对应版本的 SDK wheel。连接 Core 另需 C-01 的 vade_protocol
-# Python 绑定和本机原生库；只用独立模式可省略 [core]。
-python -m pip install ../wheels/vade_sdk-0.2.*.whl -e '.[core]'
+# 在本模块独立仓内用自己的 Python 3.12 虚拟环境。../wheels 只放一个
+# 经校验且符合 pyproject.toml 版本约束的 SDK wheel，不能用 Core 的 venv。
+python -m pip install ../wheels/vade_sdk-*.whl -e '.[core]'
+python -m pip check
+python -m pip install pytest pytest-asyncio
 
-pytest tests -q                              # 94 passed（含 core parity；无 SDK 时 server/parity skip）
+python -m pytest tests -q -rs
 python -m model_module --check               # exit 0，manifest 打到 stdout
-python -m model_module --standalone chat \
-  --args '{"messages":[{"role":"user","content":"用一句话说明什么是模块化"}]}'
+
 ```
 
 接本地 OpenAI 兼容服务（无需 key）：
@@ -273,19 +276,22 @@ MODEL_BASE_URL=http://127.0.0.1:8080/v1 MODEL_NAME=qwen2.5 MODEL_TIMEOUT_S=30 \
   --args '{"messages":[{"role":"user","content":"hi"}]}'
 ```
 
-接 core（需要 key 白名单与 core 的 Noise 公钥）：
+连接 Core 还需要同构建、同平台的 C-01 绑定目录（`vade_protocol.py` 与配套原生库）在 `PYTHONPATH`。
+先将**本实例**公钥加入 Core 白名单，妥善保存对应的 `MODULE_KEY_PATH`；设置可信的 `CORE_PUBLIC_KEY`
+（Noise 公钥，64 位十六进制）及 `VADE_CORE_URL`（证书受信、主机名匹配的 `wss://` 地址）。
+不要用浏览器配对码、管理员令牌或 TLS 指纹替代公钥。
 
 ```bash
-CORE_PUBLIC_KEY=<64 hex> MODULE_KEY_PATH=data/module.key \
+CORE_PUBLIC_KEY="${CORE_PUBLIC_KEY:?}" MODULE_KEY_PATH=data/module.key \
   MODEL_BASE_URL=https://api.example.com/v1 MODEL_NAME=... MODEL_API_KEY_ENV=MODEL_API_KEY \
-  python -m model_module --core wss://127.0.0.1:8443
+  python -m model_module --core "${VADE_CORE_URL:?}"
 ```
 
 ## core 侧切换
 
 ```toml
 [llm]
-provider = "module"          # builtin | module
+provider = "module"
 model_module = "com.example.model"
 fallback_to_builtin = false  # 模块不在线时是否回落
 ```
@@ -294,44 +300,57 @@ fallback_to_builtin = false  # 模块不在线时是否回落
   `priority=100`，另一个 50 的模块不会被选中。
 - 模块不在线且 `fallback_to_builtin=false` → `turn.failed(UNAVAILABLE)`，错误
   消息是 "no model module is online"（可读，不是 traceback）。
-- `fallback_to_builtin=true` → 静默回落到内置适配器，会话不中断，但这次 turn 的
-  `llm.call` 归因是 builtin。
+- `fallback_to_builtin=true` 允许在满足回退条件时使用已配置的内置适配器，不保证所有错误都能回退。
 - 切换不改历史：transcript 里已有的 assistant/tool 消息原样进入下一次请求。
 
-> **本仓库未执行 core e2e。** 这里没有 core 的 router/registry 依赖；验收第 6、7
-> 条（`provider=module` 完成一轮含工具调用的对话、两个 model 模块选 100）需要在
-> monorepo 里带 core 跑。模块侧已把 `priority`、`exclusive`、`fallback` 依赖的
-> 错误码（`UNAVAILABLE`）和工具名 `chat` 固定下来。
+> 独立测试不等于 Core 联调。另用匹配的 Core 检出验证一次包含工具调用的对话、两个不同
+> 优先级的实例以及模块断开后的选路。固定模块或模型时，只在符合条件的候选中比较优先级。
 
 ## 容器
 
-**这个镜像必须从 Vade monorepo 根构建**：拆分仓没有 `sdk/python`，而
-`--standalone` 也要经过 `ModuleApp`，所以只有 monorepo 布局能成立。
+在**本模块仓库根目录**构建，不依赖 Core 的源码树。使用全新的 `dist/container`，只放一个
+满足 `pyproject.toml` 约束且已核验的 SDK wheel，以及经审核的目标 Linux 架构依赖。
+下例在目标架构的 Linux Docker 主机上执行（POSIX shell）：
 
 ```bash
-# 在 Vade 仓库根（把本仓源码放到 modules/model/）
-docker build -f modules/model/Dockerfile -t vade/model:dev .
-
-docker run --rm \
-  -e MODEL_BASE_URL=http://host.docker.internal:8080/v1 \
-  -e MODEL_NAME=qwen2.5 \
-  -e MODEL_TIMEOUT_S=30 \
-  vade/model:dev --standalone chat \
-  --args '{"messages":[{"role":"user","content":"hi"}]}'
+set -eu
+mkdir -p dist
+mkdir dist/container
+cp ../wheels/vade_sdk-*.whl dist/container/
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/dist/container:/wheels" \
+  python:3.12-slim python -m pip download --no-cache-dir --only-binary=:all: \
+  -d /wheels 'setuptools>=68' wheel packaging 'websockets>=13' 'cryptography>=42'
+docker build -t vade-model:local .
+docker run --rm --network=none vade-model:local --check
 ```
 
-镜像以 uid 10001 运行，`/data` 是唯一可写卷，`CMD` 是
-`--core wss://core:8443`。Noise 绑定 `vade_protocol` 不在镜像里：要么从带
-`protocol/core` 的 monorepo 重建，要么把 `vade_protocol.py` +
-`libvade_protocol.so` 挂到 `/opt/vade-sdk`。
+**可选：用已核验的一对发行 wheel 构建。** 默认源码构建仍遵守 `pyproject.toml`，不能仅替换为不兼容的新版 SDK。
+如已有配套发行制品，用全新的 `dist/container`，放入上述依赖 wheel，以及同批的一个 `vade_sdk-*.whl`
+和一个 `model_module-*.whl`。当前检出的 `manifest.json` 必须与发行模块一致。
+从独立可信的核验记录取得两份小写 SHA-256，不要把待验证文件的自算值当作信任依据。
+此模式直接安装这对 wheel，不修改源码版本或跳过依赖检查。摘要缺失/错误、依赖不匹配、清单不一致都会停止构建。
+
+```bash
+docker build --build-arg VADE_SDK_SHA256="${VADE_SDK_SHA256:?}" \
+  --build-arg VADE_MODULE_SHA256="${VADE_MODULE_SHA256:?}" -t vade-model:pair .
+docker run --rm --network=none vade-model:pair --check
+```
+
+下载步骤要访问软件源；镜像中的 pip **只使用本地 wheel**。镜像自带 SDK，入口直接接收模块参数。
+联机时给每个实例挂独立持久卷 `/data`（uid 10001 可写，保留 `/data/module.key`），将匹配的 Linux
+C-01 绑定目录只读挂到 `/opt/vade-protocol`。运行时传入 `CORE_PUBLIC_KEY` 和 `--core wss://…`，
+不要在构建上下文放 Core 配置、实例私钥或凭据。裸进程与容器的真实调用一致性须另验。
+
+`--check` 不调用模型。真正运行 `chat` 前，先设置 `MODEL_BASE_URL`、`MODEL_NAME` 及所需凭据；
+不要把凭据写进镜像或配置示例。容器里的 `127.0.0.1` 不是宿主机。
 
 ## 五道门（本仓库能验的部分）
 
 | 门 | 状态 |
 |---|---|
 | 独立运行 | `--standalone chat` 对本地 `http.server` 的测试通过（真实 urllib + JSON） |
-| 独立测试 | `pytest tests -q` → 94 passed；无 SDK 时 server/parity 自动 skip，纯函数与 provider 仍然全绿 |
-| 独立部署 | Dockerfile 提供；构建需要 `python:3.12-slim` 与 `websockets`/`cryptography` 轮子 |
+| 独立测试 | `python -m pytest tests -q -rs`；缺 SDK 或 Core 时核对跳过的适配器和 parity 用例 |
+| 独立部署 | 按上文准备构建输入；须另验与裸进程调用一致性 |
 | 独立失败 | 模块无持久状态；进程死掉后 core 侧是 `UNAVAILABLE`（由 C3 的 provider 决定） |
 | 独立观测 | 每行 JSON 带 `module_id` / `instance_id` / `tool` / `duration_ms`；日志无原文 |
 
