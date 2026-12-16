@@ -125,9 +125,9 @@ def _make_chat(client_factory: Callable[[], Any], log: Any) -> Callable[..., dic
 def build_app(client: Any = None, logger: Any = None) -> Any:
     """Build the ModuleApp. Importing the SDK happens here, not at import time.
 
-    `client` is for tests only: a duck-typed object with
-    `chat(body) -> (payload, attempts)`. Production always builds a
-    `ModelClient` from the current process environment on each call.
+    A D112 reviewed profile supplies a fixed client. The ordinary CLI
+    builds a ModelClient from its own environment on every call. Tests
+    may supply a fake with the same chat(body) contract.
     """
     from vade_sdk import ModuleApp, ToolSpec
 

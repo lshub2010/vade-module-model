@@ -50,6 +50,7 @@ __all__ = [
     "HttpRequest",
     "HttpResponse",
     "ModelClient",
+    "managed_client",
     "urllib_transport",
     "RETRIABLE_STATUS_NOTE",
     "MAX_TOTAL_S",
@@ -464,3 +465,34 @@ class ModelClient:
             )
         except Exception:  # a broken logger must not fail a model call
             pass
+
+
+class _ManagedModelClient(ModelClient):
+    """A single reviewed local destination. Neither inherit nor acquire credentials."""
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"vade-model-module/{__version__}",
+        }
+
+    def chat(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+        # Even a per-turn model pin must not redirect a managed request
+        # to another model on the same operator-reviewed endpoint.
+        if body.get("model", "") not in ("", self.config.model):
+            raise ToolFailure("PERMISSION_DENIED", "model not in the approved local profile")
+        return super().chat({**body, "model": self.config.model})
+
+
+def managed_client(raw: bytes) -> ModelClient:
+    """No profile discovery, ambient settings, third-party names or fallback."""
+    from ._managed_loopback import parse_loopback_settings
+
+    profile = parse_loopback_settings(raw)
+    return _ManagedModelClient(ModelConfig(
+        base_url=profile.base_url,
+        model=profile.model_name,
+        # Avoid duplicate local work after ambiguous completion.
+        max_retries=0,
+    ))
