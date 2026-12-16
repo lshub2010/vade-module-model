@@ -101,6 +101,10 @@ def _make_chat(client_factory: Callable[[], Any], log: Any) -> Callable[..., dic
             raise
 
         usage = result.get("usage") or {}
+        # Preserve the result, but never log arbitrary text from the provider.
+        reason = result.get("finish_reason")
+        if reason not in ("stop", "tool_calls", "length", "content_filter"):
+            reason = "other"
         log.info(
             "model chat",
             tool="chat",
@@ -108,7 +112,7 @@ def _make_chat(client_factory: Callable[[], Any], log: Any) -> Callable[..., dic
             messages_digest=digest,
             prompt_tokens=usage.get("prompt_tokens", 0),
             completion_tokens=usage.get("completion_tokens", 0),
-            finish_reason=result.get("finish_reason"),
+            finish_reason=reason,
             attempts=attempts,
             truncated=bool(result.get("truncated")),
             duration_ms=int((time.monotonic() - started) * 1000),
@@ -123,8 +127,7 @@ def build_app(client: Any = None, logger: Any = None) -> Any:
 
     `client` is for tests only: a duck-typed object with
     `chat(body) -> (payload, attempts)`. Production always builds a
-    `ModelClient` from the environment, per call, so a changed key or base URL
-    needs no module restart.
+    `ModelClient` from the current process environment on each call.
     """
     from vade_sdk import ModuleApp, ToolSpec
 
