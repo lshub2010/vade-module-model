@@ -5,6 +5,8 @@ I/O is one POST. A dependency here would be a dependency in every image that
 runs a model module, for a client that is 80 lines of `urllib`.
 
 Rules (M6 §六):
+  * no implicit provider: require an operator-selected destination; only
+    literal loopback may use HTTP or omit credentials;
   * the API key is read ONLY from the environment variable named by
     `MODEL_API_KEY_ENV` (default `MODEL_API_KEY`) — never from config, never
     logged, never in an error message;
@@ -25,9 +27,12 @@ local `http.server`.
 
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import os
 import random
+import re
 import socket
 import time
 import urllib.error
@@ -66,8 +71,8 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 #: replaying it would burn the prompt twice for the same answer.
 RETRIABLE_STATUS_NOTE = "408, 429, 5xx"
 
-DEFAULT_BASE_URL = "https://api.openai.com/v1"
-DEFAULT_MODEL = "gpt-4o-mini"
+_LOOPBACK = {"127.0.0.1", "::1"}
+_LOCAL_DEFAULT_MODEL = "gpt-4o-mini"
 DEFAULT_TIMEOUT_S = 120.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_BASE_S = 0.5
@@ -77,12 +82,40 @@ DEFAULT_RETRY_BASE_S = 0.5
 class ModelConfig:
     """Resolved configuration. The API key is NOT a field: only its env name."""
 
-    base_url: str = DEFAULT_BASE_URL
-    model: str = DEFAULT_MODEL
+    base_url: str = ""
+    model: str = ""
     api_key_env: str = "MODEL_API_KEY"
     timeout_s: float = DEFAULT_TIMEOUT_S
     max_retries: int = DEFAULT_MAX_RETRIES
     retry_base_s: float = DEFAULT_RETRY_BASE_S
+
+    def __post_init__(self) -> None:
+        # Validate the actual transport configuration, including direct users
+        # of ModelClient. Do not depend on a UI or the caller for this check.
+        if not self.base_url:
+            raise ToolFailure("UNAVAILABLE", "MODEL_BASE_URL is required; no provider configured")
+        try:
+            parts = urllib.parse.urlsplit(self.base_url)
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            raise ToolFailure("INTERNAL", "invalid MODEL_BASE_URL") from None
+        # Match the entire authority, not just hostname. urlsplit can discard
+        # controls or accept extra characters after a bracketed IPv6 literal.
+        authority = f"[{host}]" if host and ":" in host else host
+        if port is not None:
+            authority = f"{authority}:{port}"
+        if (
+            not host or port == 0 or parts.netloc.lower() != authority
+            or not re.fullmatch(r"[A-Za-z0-9._~:/\[\]-]+", self.base_url)
+            or not (parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK))
+        ):
+            raise ToolFailure("INTERNAL", "MODEL_BASE_URL must use HTTPS or literal loopback HTTP")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", self.api_key_env):
+            raise ToolFailure("INTERNAL", "invalid MODEL_API_KEY_ENV")
+
+    @property
+    def loopback(self) -> bool:
+        return urllib.parse.urlsplit(self.base_url).hostname in _LOOPBACK
 
     @property
     def endpoint(self) -> str:
@@ -98,9 +131,9 @@ def _env_float(env: Mapping[str, str], name: str, default: float, *, low: float,
     try:
         value = float(raw)
     except ValueError:
-        raise ToolFailure("INTERNAL", f"{name} must be a number, got {raw!r}") from None
+        raise ToolFailure("INTERNAL", f"{name} must be a number") from None
     if not low <= value <= high:
-        raise ToolFailure("INTERNAL", f"{name} must be within [{low}, {high}], got {value}")
+        raise ToolFailure("INTERNAL", f"{name} must be within [{low}, {high}]")
     return value
 
 
@@ -111,25 +144,20 @@ def _env_int(env: Mapping[str, str], name: str, default: int, *, low: int, high:
     try:
         value = int(raw)
     except ValueError:
-        raise ToolFailure("INTERNAL", f"{name} must be an integer, got {raw!r}") from None
+        raise ToolFailure("INTERNAL", f"{name} must be an integer") from None
     if not low <= value <= high:
-        raise ToolFailure("INTERNAL", f"{name} must be within [{low}, {high}], got {value}")
+        raise ToolFailure("INTERNAL", f"{name} must be within [{low}, {high}]")
     return value
 
 
 def config_from_env(env: Mapping[str, str] | None = None) -> ModelConfig:
     """Read `MODEL_*` from the environment (per call, so a restart is not needed)."""
     environ = os.environ if env is None else env
-    base_url = (environ.get("MODEL_BASE_URL") or DEFAULT_BASE_URL).strip().rstrip("/")
-    parts = urllib.parse.urlsplit(base_url)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise ToolFailure(
-            "INTERNAL", "MODEL_BASE_URL must be an absolute http(s) URL (e.g. https://api.openai.com/v1)"
-        )
-    model = (environ.get("MODEL_NAME") or DEFAULT_MODEL).strip()
-    if not model:
+    base_url = environ.get("MODEL_BASE_URL", "").strip(" ").rstrip("/")
+    model = environ.get("MODEL_NAME", "").strip()
+    if not model and "MODEL_NAME" in environ:
         raise ToolFailure("INTERNAL", "MODEL_NAME must not be empty")
-    api_key_env = (environ.get("MODEL_API_KEY_ENV") or "MODEL_API_KEY").strip() or "MODEL_API_KEY"
+    api_key_env = environ.get("MODEL_API_KEY_ENV", "MODEL_API_KEY")
     return ModelConfig(
         base_url=base_url,
         model=model,
@@ -166,7 +194,8 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_OPENER = urllib.request.build_opener(_NoRedirect)
+# Ambient HTTP(S)_PROXY must not turn a local chat into an external request.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def urllib_transport(request: HttpRequest) -> HttpResponse:
@@ -186,12 +215,11 @@ def urllib_transport(request: HttpRequest) -> HttpResponse:
                 body=response.read(MAX_RESPONSE_BYTES + 1),
             )
     except urllib.error.HTTPError as exc:
-        try:
-            body = exc.read()
-        except OSError:  # a broken error body is still an error response
-            body = b""
-        headers = dict(exc.headers.items()) if exc.headers else {}
-        return HttpResponse(status=int(exc.code), headers=headers, body=body)
+        # The status and Retry-After are sufficient; don't buffer, parse, or
+        # repeat any untrusted error data, even for redirects or large 5xx.
+        with exc:
+            headers = dict(exc.headers.items()) if exc.headers else {}
+            return HttpResponse(status=int(exc.code), headers=headers, body=b"")
 
 
 def _is_timeout(exc: BaseException) -> bool:
@@ -213,29 +241,9 @@ def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
         seconds = float(str(raw).strip())
     except ValueError:  # HTTP-date form is legal but not worth parsing here
         return None
-    if seconds < 0:
+    if not math.isfinite(seconds) or seconds < 0:
         return None
     return min(seconds, MAX_RETRY_AFTER_S)
-
-
-def _error_kind(body: bytes) -> str:
-    """Only a provider's error type/code — never its message (it may echo input)."""
-    try:
-        payload = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
-        return "non-json body"
-    if not isinstance(payload, Mapping):
-        return "non-object body"
-    error = payload.get("error")
-    if isinstance(error, Mapping):
-        for key in ("type", "code", "status"):
-            value = error.get(key)
-            if isinstance(value, str) and value:
-                return value[:80]
-        return "error object"
-    if isinstance(error, str):
-        return error[:80]
-    return "error"
 
 
 class ModelClient:
@@ -267,9 +275,14 @@ class ModelClient:
         boundary (M6 §五). `tools.normalize_response` is the pure function that
         does the work; this method only decides when a body is an answer.
         """
+        # Resolve endpoint, model and credential before encoding or retrying.
+        # A per-turn model pin may select a model, never a destination.
         if not body.get("model"):
-            # `model` is a per-call override: an empty value means MODEL_NAME.
-            body = {**body, "model": self.config.model}
+            model = self.config.model or (_LOCAL_DEFAULT_MODEL if self.config.loopback else "")
+            if not model:
+                raise ToolFailure("UNAVAILABLE", "MODEL_NAME or an explicit model is required")
+            body = {**body, "model": model}
+        headers = self._headers()
         data = self._encode(body)
         deadline = self._clock() + MAX_TOTAL_S
         attempts = 0
@@ -283,14 +296,14 @@ class ModelClient:
                 raise failure
             request = HttpRequest(
                 url=self.config.endpoint,
-                headers=self._headers(),
+                headers=headers,
                 body=data,
                 # Never let one attempt outlive the total budget.
                 timeout_s=min(self.config.timeout_s, remaining),
             )
             try:
                 response = self._transport(request)
-            except (TimeoutError, socket.timeout) as exc:
+            except (TimeoutError, socket.timeout):
                 raise self._failure(
                     "TIMEOUT",
                     f"upstream did not answer within {request.timeout_s:.1f} s",
@@ -330,6 +343,8 @@ class ModelClient:
                 raise self._failure(
                     "UNAVAILABLE", f"cannot reach the model endpoint ({type(exc).__name__})", attempts
                 ) from None
+            except (http.client.HTTPException, ValueError):
+                raise self._failure("INTERNAL", "invalid upstream HTTP exchange", attempts) from None
 
             if 200 <= response.status < 300:
                 if len(response.body) > MAX_RESPONSE_BYTES:
@@ -338,7 +353,11 @@ class ModelClient:
                         f"upstream response exceeds {MAX_RESPONSE_BYTES} bytes",
                         attempts,
                     )
-                return normalize_response(self._decode(response)), attempts
+                try:
+                    return normalize_response(self._decode(response)), attempts
+                except ToolFailure as exc:
+                    exc.attempts = attempts
+                    raise
 
             if _is_retriable_status(response.status) and attempts <= self.config.max_retries:
                 retry_after = _retry_after_seconds(response.headers)
@@ -348,14 +367,14 @@ class ModelClient:
                     if delay > 0:
                         self._sleep(delay)
                     continue
-            raise self._status_failure(response.status, response.body, attempts)
+            raise self._status_failure(response.status, attempts)
 
     # ----------------------------------------------------------------- helpers
     def _encode(self, body: Mapping[str, Any]) -> bytes:
         try:
             return json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError) as exc:
-            raise ToolFailure("INVALID_ARGUMENT", f"request body is not JSON-serialisable: {exc}") from None
+        except (TypeError, ValueError, RecursionError):
+            raise ToolFailure("INVALID_ARGUMENT", "request body is not JSON-serialisable") from None
 
     def _headers(self) -> dict[str, str]:
         headers = {
@@ -363,9 +382,13 @@ class ModelClient:
             "Accept": "application/json",
             "User-Agent": f"vade-model-module/{__version__}",
         }
-        key = os.environ.get(self.config.api_key_env)
-        if key and key.strip():
-            headers["Authorization"] = f"Bearer {key.strip()}"
+        key = os.environ.get(self.config.api_key_env, "")
+        if key and not re.fullmatch(r"[!-~]+", key):
+            raise ToolFailure("INTERNAL", "invalid model API key format")
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        elif not self.config.loopback:
+            raise ToolFailure("UNAVAILABLE", "model API key required for a remote provider")
         return headers
 
     def _delay(self, attempts: int) -> float:
@@ -383,7 +406,7 @@ class ModelClient:
     def _decode(self, response: HttpResponse) -> dict[str, Any]:
         try:
             payload = json.loads(response.body)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, RecursionError):
             raise ToolFailure("INTERNAL", "upstream returned a non-JSON body") from None
         if not isinstance(payload, dict):
             raise ToolFailure("INTERNAL", "upstream returned a non-object JSON body")
@@ -394,23 +417,21 @@ class ModelClient:
         failure.attempts = attempts
         return failure
 
-    def _status_failure(self, status: int, body: bytes, attempts: int) -> ToolFailure:
-        kind = _error_kind(body)
+    def _status_failure(self, status: int, attempts: int) -> ToolFailure:
         if status in (401, 403):
             return self._failure(
                 "PERMISSION_DENIED",
-                f"upstream rejected the credentials (HTTP {status}); check the env var "
-                f"{self.config.api_key_env}",
+                f"upstream rejected the credentials (HTTP {status}); check model API key",
                 attempts,
             )
         if status == 404:
             return self._failure(
-                "NOT_FOUND", f"upstream has no such model or endpoint (HTTP 404, {kind})", attempts
+                "NOT_FOUND", "upstream has no such model or endpoint (HTTP 404)", attempts
             )
         if status == 413:
-            return self._failure("PAYLOAD_TOO_LARGE", f"upstream rejected the body as too large (HTTP 413)", attempts)
+            return self._failure("PAYLOAD_TOO_LARGE", "upstream rejected the body as too large (HTTP 413)", attempts)
         if status == 408:
-            return self._failure("TIMEOUT", f"upstream timed out (HTTP 408, {kind})", attempts)
+            return self._failure("TIMEOUT", "upstream timed out (HTTP 408)", attempts)
         if status == 429:
             return self._failure(
                 "OVERLOADED",
@@ -420,11 +441,11 @@ class ModelClient:
         if 500 <= status:
             return self._failure(
                 "UNAVAILABLE",
-                f"upstream failed after {attempts} attempt(s) (HTTP {status}, {kind})",
+                f"upstream failed after {attempts} attempt(s) (HTTP {status})",
                 attempts,
             )
         if 400 <= status:
-            return self._failure("INVALID_ARGUMENT", f"upstream rejected the request (HTTP {status}, {kind})", attempts)
+            return self._failure("INVALID_ARGUMENT", f"upstream rejected the request (HTTP {status})", attempts)
         return self._failure("INTERNAL", f"upstream returned unexpected HTTP {status}", attempts)
 
     def _log_retry(self, attempts: int, status: str, delay: float) -> None:

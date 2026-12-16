@@ -141,8 +141,8 @@ def messages_digest(messages: list[Any]) -> str:
     """
     try:
         canonical = _compact(messages, sort_keys=True).encode("utf-8")
-    except (TypeError, ValueError) as exc:
-        raise ToolFailure("INVALID_ARGUMENT", f"messages must be JSON-serialisable: {exc}") from None
+    except (TypeError, ValueError, RecursionError):
+        raise ToolFailure("INVALID_ARGUMENT", "messages must be JSON-serialisable") from None
     return hashlib.sha256(canonical).hexdigest()[:16]
 
 
@@ -174,7 +174,7 @@ def validate_messages(messages: Any) -> list[dict[str, Any]]:
         role = message.get("role")
         if role not in ROLES:
             raise ToolFailure(
-                "INVALID_ARGUMENT", f"{where}.role must be one of {list(ROLES)}, got {role!r}"
+                "INVALID_ARGUMENT", f"{where}.role must be one of {list(ROLES)}"
             )
         content = message.get("content")
         if content is not None and not isinstance(content, str):
@@ -185,8 +185,8 @@ def validate_messages(messages: Any) -> list[dict[str, Any]]:
             )
         try:
             size = _json_bytes(message, sort_keys=True)
-        except (TypeError, ValueError) as exc:
-            raise ToolFailure("INVALID_ARGUMENT", f"{where} is not JSON-serialisable: {exc}") from None
+        except (TypeError, ValueError, RecursionError):
+            raise ToolFailure("INVALID_ARGUMENT", f"{where} is not JSON-serialisable") from None
         if size > MAX_MESSAGE_BYTES:
             raise ToolFailure(
                 "INVALID_ARGUMENT",
@@ -286,19 +286,6 @@ def build_request_body(
 # -------------------------------------------------------------------- response
 
 
-def _upstream_kind(error: Any) -> str:
-    """A provider's error *type/code*, never its message or the prompt echo."""
-    if isinstance(error, Mapping):
-        for key in ("type", "code", "status"):
-            value = error.get(key)
-            if isinstance(value, str) and value:
-                return value[:80]
-        return "object"
-    if isinstance(error, str):
-        return error[:80]
-    return "unknown"
-
-
 def _content_text(value: Any) -> str:
     """Flatten OpenAI string content or a text-parts array into one string."""
     if value is None:
@@ -320,7 +307,7 @@ def _content_text(value: Any) -> str:
                 continue  # handled by _tool_calls
             else:
                 raise ToolFailure(
-                    "INTERNAL", f"upstream returned a non-text content part ({_upstream_kind(part)})"
+                    "INTERNAL", "upstream returned a non-text content part"
                 )
         return "".join(parts)
     if isinstance(value, Mapping):
@@ -455,10 +442,9 @@ def normalize_response(payload: Any) -> dict[str, Any]:
     """Translate any supported upstream shape into M6 §五's frozen result."""
     if not isinstance(payload, Mapping):
         raise ToolFailure("INTERNAL", "upstream returned a non-object JSON body")
-    if "error" in payload and not payload.get("choices") and "message" not in payload:
-        raise ToolFailure(
-            "INTERNAL", f"upstream returned an error object ({_upstream_kind(payload.get('error'))})"
-        )
+    # Even type/code/status can contain echoed credentials or a full prompt.
+    if payload.get("error") is not None:
+        raise ToolFailure("INTERNAL", "upstream returned an error object")
 
     choice = _pick_choice(payload)
     message = choice.get("message")
@@ -487,8 +473,8 @@ def result_bytes(result: Any) -> int:
     """Byte size of the result as the SDK will serialise it."""
     try:
         return _json_bytes(result)
-    except (TypeError, ValueError) as exc:
-        raise ToolFailure("INTERNAL", f"result is not JSON-serialisable: {exc}") from None
+    except (TypeError, ValueError, RecursionError):
+        raise ToolFailure("INTERNAL", "result is not JSON-serialisable") from None
 
 
 def _safe_prefix(text: str, length: int) -> str:
