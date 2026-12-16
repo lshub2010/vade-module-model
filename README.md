@@ -1,7 +1,7 @@
 # model module
 
-把 LLM 调用从 core 里搬出来：core 只改一行 `provider = "module"`，对话行为
-与内置 OpenAI 适配器一致。模块本身只做一件事——`chat`——**不执行工具**，
+把 LLM 调用从 Core 移到单独进程。要先显式指定上游并完成模块配对，
+再在 Core 选择模块提供商（见下文）。模块本身只做一件事——`chat`——**不执行工具**，
 只把模型的 `tool_calls` 原样（且形状正确）交回 core。
 
 ```
@@ -23,8 +23,8 @@ core  ModuleLLMProvider ──router──▶ model/chat ──HTTP──▶ Ope
 model 模块中取最高，FR-6.3）。`exclusive` 的原因不是性能，是账单：两个实例
 同时服务同一轮会重复计费，而 completion 不是幂等的。
 
-`idempotent=false` 是刻意的：router 不会替我们重试。模块内部只对**尚未读到
-任何响应**的 429/5xx/连接错误重试（见下），那不会重复计费。
+`idempotent=false` 是刻意的：router 不会替我们重试。模块对部分 HTTP 错误和连接错误重试（见下）。
+重试并不保证上游没有处理过请求；对计费敏感时设 `MODEL_MAX_RETRIES=0`。
 
 `model` 是可选参数，M6 §四 的表里没有它，但 core 的 `ModuleLLMProvider` 在
 turn 被 pin 到某个模型时会发 `model`（`core/vade/llm/module.py`）。schema 用
@@ -61,12 +61,12 @@ turn 被 pin 到某个模型时会发 `model`（`core/vade/llm/module.py`）。s
 
 ## 配置
 
-全部来自环境变量，**每次调用重新读取**（换 key / base URL 不需要重启模块）。
+独立运行时，每次调用读取**当前进程内**的环境。变更服务管理器或容器的环境后，请重启模块。
 
 | 变量 | 默认 | 含义 |
 |---|---|---|
-| `MODEL_BASE_URL` | `https://api.openai.com/v1` | 上游根地址；也可直接给 `.../chat/completions` |
-| `MODEL_NAME` | `gpt-4o-mini` | 调用未指定 `model` 时使用 |
+| `MODEL_BASE_URL` | 未设置时不发请求 | 显式指定 HTTPS 上游。只有 `127.0.0.1` 和 `[::1]` 可用 HTTP |
+| `MODEL_NAME` | 仅回环兼容默认值 `gpt-4o-mini` | 建议显式设置；远程上游没有默认模型，必须在环境或本次请求中指定 |
 | `MODEL_API_KEY_ENV` | `MODEL_API_KEY` | **存放 key 的环境变量名** |
 | `MODEL_API_KEY` | 未设置 | key 本体；只从这个（或上面改名的）变量读 |
 | `MODEL_TIMEOUT_S` | `120` | 单次尝试的 socket 超时，`0.1…600` |
@@ -76,9 +76,9 @@ turn 被 pin 到某个模型时会发 `model`（`core/vade/llm/module.py`）。s
 key 的规则：
 
 - 只从环境读，**不**出现在 `manifest.json`、配置文件、日志、错误消息里。
-- key 未设置时不发 `Authorization` 头（本地 llama.cpp / vLLM 常常不需要），
-  而不是发一个空 Bearer。
-- 配错的 `MODEL_BASE_URL` / 超时 / 重试次数 → `INTERNAL`，消息里只有变量名和
+- 远程上游需要有效的凭据格式，否则请求在本地终止。只有数字回环地址可省略凭据。
+  独立模式下如已配置密钥，即便目标是回环地址也会发送；测试本地服务前清除相关凭据。
+- 未设置上游时返回 `UNAVAILABLE`。配错的 `MODEL_BASE_URL` / 超时 / 重试次数 → `INTERNAL`，消息里只有变量名和
   允许范围，没有 key。
 
 ## 请求与上游形状
@@ -202,11 +202,11 @@ SDK 的信封里也有一个 `truncated`（`call_tool` 返回的），v0.1 永�
   `finish_reason` / `attempts` / `truncated` / `duration_ms`；
 - 失败记 `code` / `attempts` / `messages` / `messages_digest` / `duration_ms`；
 - 重试记 `attempt` / `status` / `delay_ms` / `max_attempts`。
-- **绝不记 prompt、completion、tool 参数、API key**。错误消息只带 HTTP 状态和
-  上游 `error.type` / `error.code`，不带上游 `error.message`（它可能回显输入）。
+- **绝不记 prompt、completion、tool 参数、API key**。上游报错只报告状态和本地固定提示，
+  不回显任何上游错误字段。未识别的 `finish_reason` 在日志中记作 `other`。
 - `tests/test_server.py` 用一段标记字符串对 stdout/stderr 做子串断言；日志里出现
   原文即测试失败。
-- HTTP 层**不跟随重定向**（避免把 `Authorization` 带到另一个 host），响应体上限
+- HTTP 层不继承系统代理，**不跟随重定向**（避免把 `Authorization` 带到另一个 host），响应体上限
   2 MiB；越界都是 `PAYLOAD_TOO_LARGE`，3xx 是 `INTERNAL`。
 
 ## 与内置适配器一致

@@ -61,7 +61,7 @@ def _success(content: str = "hi") -> provider.HttpResponse:
 
 def _config(**overrides) -> provider.ModelConfig:
     base = dict(
-        base_url="http://model.test/v1",
+        base_url="http://127.0.0.1:12345/v1",
         model="mock-model",
         api_key_env="MODEL_API_KEY",
         timeout_s=5.0,
@@ -107,7 +107,7 @@ def test_success_posts_once_with_bearer_auth_and_stream_false(monkeypatch):
     assert payload["message"]["content"] == "hello"
     assert len(transport.requests) == 1
     request = transport.requests[0]
-    assert request.url == "http://model.test/v1/chat/completions"
+    assert request.url == "http://127.0.0.1:12345/v1/chat/completions"
     assert request.headers["Authorization"] == "Bearer sk-test-123"
     assert request.timeout_s == 5.0
     sent = json.loads(request.body)
@@ -126,9 +126,9 @@ def test_empty_model_is_filled_from_config():
 
 def test_a_full_chat_completions_url_is_not_doubled():
     transport = FakeTransport([_success()])
-    client = _client(transport, base_url="http://model.test/v1/chat/completions")
+    client = _client(transport, base_url="http://127.0.0.1:12345/v1/chat/completions")
     client.chat(_body())
-    assert transport.requests[0].url == "http://model.test/v1/chat/completions"
+    assert transport.requests[0].url == "http://127.0.0.1:12345/v1/chat/completions"
 
 
 # ------------------------------------------------------------------------- retry
@@ -220,7 +220,8 @@ def test_upstream_error_message_is_not_echoed():
     with pytest.raises(ToolFailure) as excinfo:
         client.chat(_body())
     assert "PROMPT_ECHO_SHOULD_NOT_LEAK" not in excinfo.value.message
-    assert "bad" in excinfo.value.message
+    assert "bad" not in excinfo.value.message
+    assert "HTTP 400" in excinfo.value.message
 
 
 # --------------------------------------------------------------- timeout / connect
@@ -372,10 +373,13 @@ def test_key_env_name_is_configurable(monkeypatch):
 # ------------------------------------------------------------------------ config
 
 
-def test_config_defaults():
-    config = provider.config_from_env({})
-    assert config.base_url == provider.DEFAULT_BASE_URL
-    assert config.model == provider.DEFAULT_MODEL
+def test_config_defaults_require_an_explicit_destination():
+    with pytest.raises(ToolFailure) as exc:
+        provider.config_from_env({})
+    assert exc.value.code == "UNAVAILABLE"
+    config = provider.config_from_env({"MODEL_BASE_URL": "https://model.test/v1"})
+    assert config.base_url == "https://model.test/v1"
+    assert config.model == ""
     assert config.api_key_env == "MODEL_API_KEY"
     assert config.timeout_s == provider.DEFAULT_TIMEOUT_S
     assert config.max_retries == provider.DEFAULT_MAX_RETRIES
@@ -432,3 +436,44 @@ def test_retry_log_carries_no_request_or_prompt():
     assert fields["status"] == "http 429"
     assert fields["delay_ms"] == 500
     assert "PROMPT" not in repr(logger.calls)
+
+
+@pytest.mark.parametrize("url", [
+    "http://model.test/v1", "http://localhost:1234/v1", "http://127.0.0.2/v1",
+    "http://127.0.0.1:0/v1", "https://me@model.test/v1",
+    "https://model.test/v1?query=not-public", "https://model.test/v1#section",
+    "https://model.test/\nv1", "https://model.test:99999/v1",
+])
+def test_explicit_provider_destination_contract(url):
+    with pytest.raises(ToolFailure) as exc:
+        provider.config_from_env({"MODEL_BASE_URL": url})
+    assert exc.value.code == "INTERNAL"
+    assert url not in exc.value.message
+
+
+def test_remote_requires_model_and_key_before_transport(monkeypatch):
+    transport = FakeTransport([_success()])
+    remote = _client(transport, base_url="https://model.test/v1", model="")
+    monkeypatch.delenv("MODEL_API_KEY", raising=False)
+    for model in ("", "operator-selected"):
+        with pytest.raises(ToolFailure) as exc:
+            remote.chat({**_body(), "model": model})
+        assert exc.value.code == "UNAVAILABLE"
+        assert not transport.requests
+    monkeypatch.setenv("MODEL_API_KEY", "fixture-credential")
+    with pytest.raises(ToolFailure) as exc:
+        remote.chat({**_body(), "model": ""})
+    assert exc.value.code == "UNAVAILABLE" and not transport.requests
+    remote.chat(_body())
+    assert len(transport.requests) == 1
+    assert transport.requests[0].headers["Authorization"] == "Bearer fixture-credential"
+
+
+@pytest.mark.parametrize("field", ["type", "code", "message", "status"])
+@pytest.mark.parametrize("status", [200, 400, 401, 404, 429, 503])
+def test_no_provider_error_text_on_failure(status, field):
+    sentinel = "PRIVATE_RESPONSE_MARKER"
+    transport = FakeTransport([_response(status, {"error": {field: sentinel}})])
+    with pytest.raises(ToolFailure) as exc:
+        _client(transport, max_retries=0).chat(_body())
+    assert sentinel not in str(exc.value) and exc.value.attempts == 1
