@@ -129,7 +129,8 @@ def test_rejects_an_unknown_role():
     with pytest.raises(tools.ToolFailure) as excinfo:
         tools.validate_messages([_message(role="developer")])
     assert excinfo.value.code == "INVALID_ARGUMENT"
-    assert "developer" in excinfo.value.message
+    assert "developer" not in excinfo.value.message
+    assert "messages[0].role" in excinfo.value.message
 
 
 def test_rejects_non_string_content_and_non_object_messages():
@@ -353,7 +354,8 @@ def test_error_objects_are_not_mistaken_for_answers():
     with pytest.raises(tools.ToolFailure) as excinfo:
         tools.normalize_response({"error": {"type": "invalid_request_error", "message": "nope"}})
     assert excinfo.value.code == "INTERNAL"
-    assert "invalid_request_error" in excinfo.value.message
+    assert "invalid_request_error" not in excinfo.value.message
+    assert "error object" in excinfo.value.message
 
 
 # ------------------------------------------------------------------ result budget

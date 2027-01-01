@@ -462,3 +462,13 @@ def test_print_manifest_is_byte_identical_to_the_committed_file():
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == (MODULE_ROOT / "manifest.json").read_text(encoding="utf-8")
+
+
+async def test_unrecognised_finish_reason_not_echoed_to_logs(captured):
+    marker = "PRIVATE_PROVIDER_REASON"
+    payload = {"choices": [{"message": {"content": "hello"}, "finish_reason": marker}]}
+    app = server.build_app(client=FakeClient(payload), logger=_logger(captured))
+    result = await app.call_tool("chat", _chat_args())
+    assert result["ok"] and result["result"]["finish_reason"] == marker
+    assert marker not in captured.getvalue()
+    assert [r["finish_reason"] for r in _records(captured) if r["msg"] == "model chat"] == ["other"]
