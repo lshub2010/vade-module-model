@@ -4,13 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "model-module"
-version = "1.0.0"
+version = "1.0.0+sdk0100"
 description = "Vade model module: non-streaming OpenAI-compatible chat with retries and no prompt logging"
 requires-python = ">=3.10"
-dependencies = ["vade-sdk==0.2.*"]
+dependencies = ["vade-sdk==0.10.0"]
 
 [project.optional-dependencies]
-core = ["vade-sdk[core]==0.1.*"]
+# The base dependency above already pins the SDK version.
+core = ["vade-sdk[core]"]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [tool.setuptools]
